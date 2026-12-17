@@ -26,6 +26,7 @@ DB_PATH = Path(os.environ.get("CLAUDE_USAGE_DB", Path.home() / ".claude" / "usag
 # would misfire there because the Marketplace publish lags the GitHub release).
 SURFACE = "web"
 RESCAN_LOCK = threading.Lock()
+SECURITY_LOCK = threading.Lock()  # one secrets scan at a time; a waiting request then reads the cache
 
 
 def get_dashboard_data(db_path=DB_PATH):
@@ -283,6 +284,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         integrity="sha384-e6nUZLBkQ86NJ6TVVKAeSaK8jWa3NhkYWZFomE39AvDbQWeie9PlQqM3pmYW5d1g"
         crossorigin="anonymous"></script>
 <script>window.APP_CONFIG = __APP_CONFIG_JSON__;</script>
+<script>try { document.documentElement.dataset.theme = localStorage.getItem('theme') || (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'); } catch (e) {}</script>
 <style>
   :root {
     --bg: #161617;      /* page base */
@@ -299,6 +301,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     --raised: #2E2F31;  /* hover / raised surfaces — top of the elevation ladder */
     --selected: #262626;  /* selected chips / tabs (neutral, not accent) */
     --jump-h: 45px;  /* sticky jump-bar height; JS keeps it in sync for scroll offsets */
+    --scroll-track: #121314;
+    --scroll-thumb: #28292B;
+  }
+  [data-theme="light"] {
+    --bg: #F5F5F3; --card: #FFFFFF; --border: #E0E0DC; --text: #2A2A2A; --muted: #8A8A8C; --detail: #5C5C5F;
+    --control-edge: #A3A3A6; --accent: #C0583A; --blue: #2B7BA3; --green: #2E8A52; --red: #B23A26;
+    --raised: #EDEDEA; --selected: #E6E6E3;
+    --scroll-track: #F0F0EE; --scroll-thumb: #C9C9C6;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body { background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; font-size: 14px; }
@@ -307,13 +317,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
      which doesn't inherit VS Code's --vscode-* theme variables, so we set the
      scrollbar here: no arrows, grey thumb (#28292B, #8B8B8D on hover) over a
      #121314 track, in a 21px gutter. Also fits the dark UI standalone. */
-  * { scrollbar-width: auto; scrollbar-color: #28292B #121314; }
+  * { scrollbar-width: auto; scrollbar-color: var(--scroll-thumb) var(--scroll-track); }
   ::-webkit-scrollbar { width: 21px; height: 21px; }
-  ::-webkit-scrollbar-track { background: #121314; }
-  ::-webkit-scrollbar-thumb { background-color: #28292B; border: 3px solid transparent; background-clip: padding-box; }
+  ::-webkit-scrollbar-track { background: var(--scroll-track); }
+  ::-webkit-scrollbar-thumb { background-color: var(--scroll-thumb); border: 3px solid transparent; background-clip: padding-box; }
   ::-webkit-scrollbar-thumb:hover { background-color: #8B8B8D; }
   ::-webkit-scrollbar-thumb:active { background-color: #8B8B8D; }
-  ::-webkit-scrollbar-corner { background: #121314; }
+  ::-webkit-scrollbar-corner { background: var(--scroll-track); }
 
   header { background: var(--card); border-bottom: 1px solid var(--border); padding: 16px 24px; display: flex; align-items: center; justify-content: space-between; }
   header h1 { font-size: 18px; font-weight: 600; color: var(--text); }
@@ -328,9 +338,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     mask: url("icon.svg") no-repeat center / contain;
   }
   header .meta { color: var(--muted); font-size: 12px; text-align: right; line-height: 1.5; margin-right: 20px; }
-  #rescan-btn { background: var(--card); border: 1px solid var(--border); color: var(--muted); padding: 4px 12px; border-radius: 6px; cursor: pointer; font-size: 12px; margin-top: 4px; }
-  #rescan-btn:hover { color: var(--text); border-color: var(--accent); }
+  #rescan-btn, #theme-btn { background: var(--card); border: 1px solid var(--control-edge); color: var(--detail); padding: 4px 12px; border-radius: 6px; cursor: pointer; font-size: 12px; margin-top: 4px; }
+  #rescan-btn:hover, #theme-btn:hover { color: var(--text); border-color: var(--accent); }
   #rescan-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  header .header-actions { display: flex; align-items: center; gap: 8px; }
+  #security-link, #other-link { background: var(--card); border: 1px solid var(--control-edge); color: var(--detail); padding: 4px 12px; border-radius: 6px; font-size: 12px; margin-top: 4px; text-decoration: none; }
+  #security-link:hover, #other-link:hover { color: var(--text); border-color: var(--accent); }
 
   #filter-bar { background: var(--card); border-bottom: 1px solid var(--border); padding: 10px 24px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .filter-label { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); white-space: nowrap; }
@@ -521,11 +534,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <body>
 <header>
   <div class="header-title">
-    <span class="header-icon" role="img" aria-label="Claude Usage"></span>
-    <h1>Claude Code Usage</h1>
+    <span class="header-icon" role="img" aria-label="Vishnu's laptop"></span>
+    <h1>Vishnu's laptop &middot; AI Usage</h1>
   </div>
   <div class="meta" id="meta">Loading...</div>
-  <button id="rescan-btn" onclick="triggerRescan()" title="Scan for new usage since the last update. Adds new turns without affecting existing history.">&#x21bb; Rescan</button>
+  <div class="header-actions">
+    <button id="theme-btn" onclick="toggleTheme()">&#x263E; Dark</button>
+    <a id="other-link" href="/other" title="Usage from Antigravity, Cursor, Continue and Copilot CLI">Other tools</a>
+    <a id="security-link" href="/security" title="Secrets found in Claude Code and Codex transcripts">Security</a>
+    <button id="rescan-btn" onclick="triggerRescan()" title="Scan for new usage since the last update. Adds new turns without affecting existing history.">&#x21bb; Rescan</button>
+  </div>
 </header>
 
 <div id="filter-bar">
@@ -738,9 +756,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   <div class="footer-content">
     <p class="pricing-note">Estimates use December 2026 <a href="https://claude.com/pricing#api" target="_blank">Anthropic</a> and <a href="https://developers.openai.com/api/docs/pricing" target="_blank">OpenAI</a> API prices for models with known rates. The estimates show what API usage would cost. Subscription charges for Claude or ChatGPT follow your plan.</p>
     <p>
-      GitHub: <a href="https://github.com/phuryn/claude-usage" target="_blank">https://github.com/phuryn/claude-usage</a>
+      Vishnu's laptop
       &nbsp;&middot;&nbsp;
-      Created by: <a href="https://www.productcompass.pm" target="_blank">The Product Compass Newsletter</a>
+      Based on <a href="https://github.com/phuryn/claude-usage" target="_blank">claude-usage</a> by Pawe&#322; Huryn (<a href="https://www.productcompass.pm" target="_blank">The Product Compass</a>)
       &nbsp;&middot;&nbsp;
       License: MIT
     </p>
@@ -1041,16 +1059,32 @@ function fmtCostBig(c) { return '$' + c.toLocaleString(undefined, { minimumFract
 // the Claude Code interface (less blue). Chart legends/axes use C.axis (a touch
 // lighter than --muted so small labels stay legible on the dark card); grid uses
 // C.border.
+// Neutral and text colors per theme; series colors below read on both.
+const THEME_COLORS = {
+  dark:  { text: '#BFBFBF', muted: '#4F4F50', axis: '#6F6F70', border: '#2C2D2E', card: '#1E1F20',
+           blue: '#48A0C7', green: '#74C991', red: '#C74E39', accent: '#d97757' },
+  light: { text: '#2A2A2A', muted: '#8A8A8C', axis: '#6B6B6B', border: '#E0E0DC', card: '#FFFFFF',
+           blue: '#2B7BA3', green: '#2E8A52', red: '#B23A26', accent: '#C0583A' },
+};
+// Theme: the head script applies the saved or system theme; this flips and saves it.
+function currentTheme() { return document.documentElement?.dataset.theme === 'light' ? 'light' : 'dark'; }
+function syncThemeButton() {
+  const btn = document.getElementById('theme-btn');
+  const next = currentTheme() === 'light' ? 'dark' : 'light';
+  btn.textContent = next === 'light' ? '\u2600 Light' : '\u263E Dark';
+  btn.setAttribute('aria-label', 'Switch to ' + next + ' theme');
+}
+function toggleTheme() {
+  const t = currentTheme() === 'light' ? 'dark' : 'light';
+  document.documentElement.dataset.theme = t;
+  try { localStorage.setItem('theme', t); } catch (e) {}
+  syncThemeButton();
+  Object.assign(C, THEME_COLORS[t]);
+  Chart.defaults.color = C.axis;
+  applyFilter();  // rebuilds every chart with the new palette
+}
 const C = {
-  text:   '#BFBFBF',
-  muted:  '#4F4F50',
-  axis:   '#6F6F70',
-  border: '#2C2D2E',
-  card:   '#1E1F20',
-  blue:   '#48A0C7',
-  green:  '#74C991',
-  red:    '#C74E39',
-  accent: '#d97757',
+  ...THEME_COLORS[currentTheme()],
   amber:  '#D9A84E',
   purple: '#9B7EC7',
   teal:   '#5BB8A3',
@@ -2605,6 +2639,7 @@ function initSectionNav() {
 }
 
 initFooterMeta();
+syncThemeButton();
 initSectionNav();
 selectedRange = readURLRange();
 document.getElementById('range-select').value = selectedRange;
@@ -2613,6 +2648,225 @@ loadData();
 </body>
 </html>
 """
+
+# Shared by the Security and Other tools pages: theme, layout and table helpers.
+SUBPAGE_HEAD = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>__TITLE__ · Vishnu's laptop</title>
+<script>try { document.documentElement.dataset.theme = localStorage.getItem('theme') || (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'); } catch (e) {}</script>
+<style>
+  :root { --bg: #161617; --card: #1E1F20; --border: #2C2D2E; --text: #BFBFBF; --muted: #8B8B8D; --control-edge: #6F6F70; --accent: #d97757; --blue: #48A0C7; --green: #74C991; --red: #C74E39; }
+  [data-theme="light"] { --bg: #F5F5F3; --card: #FFFFFF; --border: #E0E0DC; --text: #2A2A2A; --muted: #5C5C5F; --control-edge: #A3A3A6; --accent: #C0583A; --blue: #2B7BA3; --green: #2E8A52; --red: #B23A26; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; font-size: 14px; }
+  header { background: var(--card); border-bottom: 1px solid var(--border); padding: 16px 24px; display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+  header h1 { font-size: 18px; font-weight: 600; }
+  header .meta { color: var(--muted); font-size: 12px; margin-left: auto; text-align: right; }
+  .header-actions { display: flex; align-items: center; gap: 8px; }
+  .header-actions a, button { background: var(--card); border: 1px solid var(--control-edge); color: var(--muted); padding: 4px 12px; border-radius: 6px; cursor: pointer; font-size: 12px; }
+  .header-actions a { text-decoration: none; }
+  .header-actions a:hover, button:hover { color: var(--text); border-color: var(--accent); }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  main { max-width: 1400px; margin: 0 auto; padding: 24px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 24px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 16px; }
+  .card .label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; }
+  .card .value { font-size: 26px; font-weight: 600; margin-top: 6px; }
+  .card .value.bad { color: var(--red); }
+  .card .value.good { color: var(--green); }
+  .card .sub { color: var(--muted); font-size: 12px; margin-top: 4px; }
+  section { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 16px; margin-bottom: 24px; overflow-x: auto; }
+  section h2 { font-size: 14px; font-weight: 600; margin-bottom: 12px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th { text-align: left; color: var(--muted); font-weight: 500; padding: 8px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  td { padding: 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  td:not(:last-child) { white-space: nowrap; }
+  tr:last-child td { border-bottom: none; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  .path { color: var(--muted); word-break: break-all; }
+  .empty { color: var(--green); padding: 8px 0; }
+  .note li { margin-left: 18px; }
+  .note { color: var(--muted); font-size: 12px; line-height: 1.7; }
+  .note strong { color: var(--text); }
+</style>
+</head>
+<body>
+"""
+
+SUBPAGE_JS = r"""// Theme: the head script applies the saved or system theme; this flips and saves it.
+function currentTheme() { return document.documentElement?.dataset.theme === 'light' ? 'light' : 'dark'; }
+function syncThemeButton() {
+  const btn = document.getElementById('theme-btn');
+  const next = currentTheme() === 'light' ? 'dark' : 'light';
+  btn.textContent = next === 'light' ? '\u2600 Light' : '\u263E Dark';
+  btn.setAttribute('aria-label', 'Switch to ' + next + ' theme');
+}
+function toggleTheme() {
+  const t = currentTheme() === 'light' ? 'dark' : 'light';
+  document.documentElement.dataset.theme = t;
+  try { localStorage.setItem('theme', t); } catch (e) {}
+  syncThemeButton();
+}
+syncThemeButton();
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+}
+function when(ts) { return ts ? new Date(ts).toLocaleString() : '\u2013'; }
+function setCard(id, n) {
+  const el = document.getElementById(id);
+  el.textContent = n;
+  el.className = 'value ' + (n ? 'bad' : 'good');
+}
+function table(head, rows) {
+  return '<table><thead><tr>' + head.map(h => '<th>' + h + '</th>').join('') + '</tr></thead><tbody>' +
+    rows.map(r => '<tr>' + r.map(c => '<td>' + c + '</td>').join('') + '</tr>').join('') + '</tbody></table>';
+}
+function fmtN(n) {
+  if (!n) return '0';
+  for (const [d, u] of [[1e9, 'B'], [1e6, 'M'], [1e3, 'K']]) if (n >= d) return (n / d).toFixed(n >= 10 * d ? 1 : 2) + u;
+  return String(n);
+}
+"""
+
+SUBPAGE_END = "</script>\n</body>\n</html>\n"
+
+SECURITY_TEMPLATE = (SUBPAGE_HEAD.replace("__TITLE__", "Security Exposure") + r"""<header>
+  <h1>Vishnu's laptop &middot; Security Exposure</h1>
+  <div class="meta" id="meta" role="status">Scanning&hellip;</div>
+  <div class="header-actions">
+    <button id="theme-btn" onclick="toggleTheme()">&#x263E; Dark</button>
+    <a href="/">&larr; Usage</a>
+    <button id="rescan-btn" onclick="load()">&#x21bb; Rescan</button>
+  </div>
+</header>
+<main>
+  <div class="cards">
+    <div class="card"><div class="label">Exposed secrets</div><div class="value" id="c-secrets">&ndash;</div></div>
+    <div class="card"><div class="label">Occurrences</div><div class="value" id="c-occ">&ndash;</div></div>
+    <div class="card"><div class="label">Projects affected</div><div class="value" id="c-projects">&ndash;</div></div>
+    <div class="card"><div class="label">Files affected</div><div class="value" id="c-files">&ndash;</div></div>
+  </div>
+  <section>
+    <h2>Exposed secrets</h2>
+    <div id="secrets"></div>
+  </section>
+  <section>
+    <h2>Where they appear</h2>
+    <div id="occurrences"></div>
+  </section>
+  <p class="note">
+    Scans Claude Code, Claude desktop and Codex transcripts, plus the chat stores of Antigravity, Cursor, Continue, Copilot CLI and OpenCode,
+    for Anthropic, OpenAI, AWS, GitHub, Slack and Google keys and for private keys.
+    Values are masked by the server: the full secret never reaches this page. Only these known formats are detected; plain passwords and connection strings are not.
+    <strong>Rotate any real key listed here.</strong> Deleting the transcript removes the local copy, but the key was already sent to the model provider.
+  </p>
+</main>
+<script>
+""" + SUBPAGE_JS + r"""function render(data) {
+  const f = data.findings;
+  const groups = {};
+  for (const x of f) {
+    const g = groups[x.fingerprint] = groups[x.fingerprint] || {first: x, n: 0, projects: new Set(), times: []};
+    g.n++; g.projects.add(x.project); if (x.timestamp) g.times.push(x.timestamp);
+  }
+  const secrets = Object.values(groups).sort((a, b) => b.n - a.n);
+  setCard('c-secrets', secrets.length);
+  setCard('c-occ', f.length);
+  setCard('c-projects', new Set(f.map(x => x.project)).size);
+  setCard('c-files', new Set(f.map(x => x.file)).size);
+  document.getElementById('meta').textContent =
+    data.files_scanned + ' files scanned · ' + new Date(data.generated_at).toLocaleString();
+  const none = '<div class="empty">No secrets found in ' + data.files_scanned + ' files.</div>';
+  document.getElementById('secrets').innerHTML = secrets.length ? table(
+    ['Type', 'Value (masked)', 'Occurrences', 'Projects', 'First seen', 'Last seen'],
+    secrets.map(g => {
+      const t = g.times.sort();
+      return [esc(g.first.type), '<code>' + esc(g.first.masked) + '</code> <span class="path">' + g.first.length + ' chars</span>',
+        g.n, esc([...g.projects].join(', ')), esc(when(t[0])), esc(when(t[t.length - 1]))];
+    })) : none;
+  const rows = f.slice().sort((a, b) => String(b.timestamp).localeCompare(String(a.timestamp)));
+  document.getElementById('occurrences').innerHTML = rows.length ? table(
+    ['Type', 'Value (masked)', 'Project', 'Session', 'Seen', 'File'],
+    rows.map(x => [esc(x.type), '<code>' + esc(x.masked) + '</code>', esc(x.project), '<code>' + esc((x.session_id || '').slice(0, 8)) + '</code>',
+      esc(when(x.timestamp)), '<span class="path">' + esc(x.file) + (x.line ? ':' + x.line : '') + '</span>'])) : none;
+}
+function load() {
+  const btn = document.getElementById('rescan-btn');
+  btn.disabled = true;
+  document.getElementById('meta').textContent = 'Scanning…';
+  fetch('/api/security', {cache: 'no-store'})
+    .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+    .then(render)
+    .catch(e => { document.getElementById('meta').textContent = 'Scan failed: ' + e.message; })
+    .finally(() => { btn.disabled = false; });
+}
+load();
+""" + SUBPAGE_END)
+
+OTHER_TEMPLATE = (SUBPAGE_HEAD.replace("__TITLE__", "Other AI tools") + r"""<header>
+  <h1>Vishnu's laptop &middot; Other AI tools</h1>
+  <div class="meta" id="meta" role="status">Reading&hellip;</div>
+  <div class="header-actions">
+    <button id="theme-btn" onclick="toggleTheme()">&#x263E; Dark</button>
+    <a href="/">&larr; Usage</a>
+    <button id="rescan-btn" onclick="load()">&#x21bb; Refresh</button>
+  </div>
+</header>
+<main>
+  <div class="cards" id="cards"></div>
+  <section>
+    <h2>Usage by model</h2>
+    <div id="models"></div>
+  </section>
+  <section>
+    <h2>Coverage</h2>
+    <ul class="note">
+      <li><strong>Claude desktop app</strong> agent sessions are on the main Usage page, as project &ldquo;Claude desktop&rdquo;.</li>
+      <li><strong>Antigravity</strong>: every model call, with exact token counts. Dates are per conversation; calls carry no time of their own.</li>
+      <li><strong>Cursor</strong>: partial. Cursor keeps token counts for only some messages and names the model for only some chats. Full usage is on cursor.com.</li>
+      <li><strong>Continue</strong>: every call. <code>ollama/</code> models ran locally and cost nothing.</li>
+      <li><strong>Copilot CLI</strong>: every session run, from the totals Copilot writes when a session closes.</li>
+      <li>Not readable: <strong>Windsurf</strong> (conversations are encrypted), <strong>VS Code Copilot Chat</strong> (no token counts), <strong>OpenCode</strong> (no messages yet).</li>
+    </ul>
+    <div id="errors" class="note"></div>
+  </section>
+  <p class="note">Token counts as each tool recorded them. Costs are not estimated: these tools bill through their own plans.</p>
+</main>
+<script>
+""" + SUBPAGE_JS + r"""function render(data) {
+  const rows = data.rows, tools = {};
+  for (const r of rows) {
+    const t = tools[r.tool] = tools[r.tool] || {tokens: 0, calls: 0, last: null};
+    t.tokens += r.input + r.output + r.cache_read + r.cache_write; t.calls += r.calls;
+    if (r.last && (!t.last || r.last > t.last)) t.last = r.last;
+  }
+  document.getElementById('cards').innerHTML = Object.entries(tools).map(([name, t]) =>
+    '<div class="card"><div class="label">' + esc(name) + '</div><div class="value">' + fmtN(t.tokens) +
+    '</div><div class="sub">tokens &middot; ' + t.calls + ' calls &middot; last used ' + esc(t.last ? new Date(t.last).toLocaleDateString() : 'unknown') + '</div></div>').join('');
+  const num = fmtN;
+  document.getElementById('models').innerHTML = rows.length ? table(
+    ['Tool', 'Model', 'Sessions', 'Calls', 'Input', 'Output', 'Cache read', 'Cache write', 'First used', 'Last used'],
+    rows.map(r => [esc(r.tool), '<code>' + esc(r.model) + '</code>', r.sessions || '&ndash;', r.calls, num(r.input), num(r.output),
+      num(r.cache_read), num(r.cache_write), esc(when(r.first)), esc(when(r.last))])) : '<div class="note">No usage found from other tools.</div>';
+  document.getElementById('errors').innerHTML = Object.entries(data.errors).map(([t, e]) =>
+    '<p>Could not read <strong>' + esc(t) + '</strong>: ' + esc(e) + '</p>').join('');
+  document.getElementById('meta').textContent = 'Read ' + new Date(data.generated_at).toLocaleString();
+}
+function load() {
+  const btn = document.getElementById('rescan-btn');
+  btn.disabled = true;
+  document.getElementById('meta').textContent = 'Reading…';
+  fetch('/api/other', {cache: 'no-store'})
+    .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+    .then(render)
+    .catch(e => { document.getElementById('meta').textContent = 'Read failed: ' + e.message; })
+    .finally(() => { btn.disabled = false; });
+}
+load();
+""" + SUBPAGE_END)
 
 
 def find_icon_file():
@@ -2704,6 +2958,44 @@ class DashboardHandler(BaseHTTPRequestHandler):
             # path captured at import.
             data = get_dashboard_data(DB_PATH)
             body = json.dumps(data).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        elif path == "/security":
+            body = SECURITY_TEMPLATE.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        elif path == "/api/security":
+            import scanner
+            with SECURITY_LOCK:
+                data = scanner.scan_secrets(projects_dirs=getattr(self.server, "projects_dirs", None))
+            body = json.dumps(data).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        elif path == "/other":
+            body = OTHER_TEMPLATE.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        elif path == "/api/other":
+            import scanner
+            body = json.dumps(scanner.other_tool_usage()).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Cache-Control", "no-store")

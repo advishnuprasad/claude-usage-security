@@ -12,7 +12,10 @@ from scanner import (
     get_db, init_db, project_name_from_cwd, parse_jsonl_file,
     aggregate_sessions, upsert_sessions, insert_turns, scan,
     _backfill_topics, _backfill_cache_1h, _ensure_column, _meta_get, _meta_set,
+    scan_secrets,
 )
+import scanner
+
 
 
 class TestProjectNameFromCwd(unittest.TestCase):
@@ -1465,6 +1468,193 @@ class TestScanFileBoundaries(unittest.TestCase):
             finally:
                 first.close()
                 second.close()
+
+
+class TestScanSecrets(unittest.TestCase):
+    # Keys are built at run time so no literal key sits in the source.
+    GH = "ghp_" + "Ab3d" * 9
+    AWS = "AKIA" + "QX7Z" * 4
+    PEM_BODY = "MIIEow" + "Kq9Z" * 20
+
+    def scan_lines(self, *records, name="s.jsonl"):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "-Users-me-proj" / name
+            path.parent.mkdir()
+            path.write_text("\n".join(json.dumps(r) for r in records) + "\n")
+            return scan_secrets(projects_dirs=[tmp])
+
+    def test_finds_and_masks_keys(self):
+        cmd = f"printf 'GITHUB_TOKEN={self.GH}' > config.py\nexport AWS_KEY={self.AWS}"
+        result = self.scan_lines({"type": "user", "sessionId": "abc", "cwd": "/Users/me/proj",
+                                  "timestamp": "2026-12-01T10:00:00Z", "message": {"content": cmd}})
+        found = {f["type"]: f for f in result["findings"]}
+        self.assertEqual(set(found), {"GitHub token", "AWS access key"})
+        gh = found["GitHub token"]
+        self.assertEqual((gh["masked"], gh["length"], gh["line"]), ("ghp_Ab3d…", 40, 1))
+        self.assertEqual((gh["project"], gh["session_id"], gh["timestamp"]), ("me/proj", "abc", "2026-12-01T10:00:00Z"))
+        payload = json.dumps(result)
+        self.assertNotIn(self.GH, payload)
+        self.assertNotIn(self.AWS, payload)
+
+    def test_private_key_needs_a_body_and_is_never_sent(self):
+        real = f"-----BEGIN RSA PRIVATE KEY-----\n{self.PEM_BODY}\n-----END RSA PRIVATE KEY-----"
+        stub = 'KEY="-----BEGIN RSA PRIVATE KEY-----\\nMIIE...\\n"'
+        result = self.scan_lines({"text": stub}, {"text": real})
+        self.assertEqual([(f["masked"], f["line"]) for f in result["findings"]], [("BEGIN RSA PRIVATE KEY", 2)])
+        self.assertNotIn(self.PEM_BODY[:20], json.dumps(result))
+
+    def test_ignores_lookalikes(self):
+        result = self.scan_lines(
+            {"data": "AAAAgJQAAT" + self.AWS + "AAAA"},             # inside base64 data
+            {"text": "AKIAIOSFODNN7EXAMPLE"},                        # AWS docs example key
+            {"text": "use the disk-encryption-key-rotation-policy"},  # 'sk-' inside a word
+        )
+        self.assertEqual(result["findings"], [])
+
+    def test_same_key_twice_on_a_line_counts_once(self):
+        result = self.scan_lines({"input": self.GH, "display": self.GH})
+        self.assertEqual(len(result["findings"]), 1)
+
+    def test_codex_rollout_takes_project_from_session_meta(self):
+        meta = {"type": "session_meta", "payload": {"id": "r1", "cwd": "/Users/me/codexproj"}}
+        result = self.scan_lines(meta, {"timestamp": "t", "payload": {"text": self.GH}}, name="rollout-x.jsonl")
+        self.assertEqual([(f["project"], f["session_id"]) for f in result["findings"]], [("me/codexproj", "r1")])
+
+
+def _pb(field, value):
+    """Protobuf wire encoding of one field: int -> varint, str/bytes -> length-delimited."""
+    def varint(n):
+        out = bytearray()
+        while True:
+            out.append((n & 0x7F) | (0x80 if n > 0x7F else 0))
+            n >>= 7
+            if not n:
+                return bytes(out)
+    if isinstance(value, int):
+        return varint(field << 3) + varint(value)
+    value = value.encode() if isinstance(value, str) else value
+    return varint(field << 3 | 2) + varint(len(value)) + value
+
+
+class TestClaudeDesktopSessions(unittest.TestCase):
+    def test_reads_hidden_transcripts_and_skips_audit_copies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            session = Path(tmp) / "acct" / "org" / "local_1"
+            transcript = session / ".claude" / "projects" / "-p" / "abc.jsonl"
+            transcript.parent.mkdir(parents=True)
+            transcript.write_text("{}\n")
+            (session / "audit.jsonl").write_text("{}\n")
+            self.assertEqual(scanner._jsonl_under(Path(tmp)), [str(transcript)])
+
+    def test_project_name(self):
+        cwd = "/Users/me/Library/Application Support/Claude/local-agent-mode-sessions/a/b/local_1/outputs"
+        self.assertEqual(project_name_from_cwd(cwd), "Claude desktop")
+
+
+class TestOtherToolUsage(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.paths = {
+            "ANTIGRAVITY_DIR": self.root / "antigravity", "CURSOR_USER_DIR": self.root / "cursor",
+            "CONTINUE_DIR": self.root / "continue", "COPILOT_SESSIONS_DIR": self.root / "copilot",
+            "OPENCODE_DB": self.root / "opencode" / "opencode.db",
+        }
+        patcher = mock.patch.multiple(scanner, **self.paths)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self._tmp.cleanup)
+
+    def sqlite(self, path, *statements):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(path)
+        for sql, *args in statements:
+            db.executemany(sql, args) if args else db.execute(sql)
+        db.commit()
+        db.close()
+
+    def rows(self):
+        result = scanner.other_tool_usage()
+        self.assertEqual(result["errors"], {})
+        return {(r["tool"], r["model"]): r for r in result["rows"]}
+
+    def test_empty_when_no_tools_installed(self):
+        self.assertEqual(self.rows(), {})
+
+    def test_antigravity_reads_model_usage_stats(self):
+        stats = _pb(1, 1532) + _pb(2, 100) + _pb(3, 20) + _pb(4, 7) + _pb(5, 300)
+        self.sqlite(self.paths["ANTIGRAVITY_DIR"] / "conversations" / "c1.db",
+                    ("CREATE TABLE steps (idx INTEGER, metadata BLOB)",),
+                    ("INSERT INTO steps VALUES (?, ?)", (0, _pb(1, _pb(1, 1765000000))), (1, _pb(1, _pb(1, 1765003600)))),
+                    ("CREATE TABLE gen_metadata (idx INTEGER, data BLOB)",),
+                    ("INSERT INTO gen_metadata VALUES (?, ?)",
+                     (0, _pb(1, _pb(4, stats) + _pb(19, "gemini-x"))),
+                     (1, _pb(1, _pb(19, "gemini-x"))),          # no usage: not a model call
+                     (2, b"\xff\xff")))                          # malformed: skipped
+        row = self.rows()[("Antigravity", "gemini-x")]
+        self.assertEqual((row["calls"], row["sessions"], row["input"], row["output"], row["cache_write"], row["cache_read"]),
+                         (1, 1, 100, 20, 7, 300))
+        self.assertEqual((row["first"][:19], row["last"][:19]), ("2025-12-06T05:46:40", "2025-12-06T06:46:40"))
+
+    def test_cursor_attributes_message_tokens_to_the_chat_model(self):
+        kv = lambda k, v: (k, json.dumps(v))
+        self.sqlite(self.paths["CURSOR_USER_DIR"] / "globalStorage" / "state.vscdb",
+                    ("CREATE TABLE cursorDiskKV (key TEXT, value BLOB)",),
+                    ("INSERT INTO cursorDiskKV VALUES (?, ?)",
+                     kv("composerData:c1", {"modelConfig": {"modelName": "claude-4-sonnet"}, "createdAt": 1700000000000}),
+                     kv("composerData:c2", {}),
+                     kv("bubbleId:c1:b1", {"tokenCount": {"inputTokens": 10, "outputTokens": 5}}),
+                     kv("bubbleId:c1:b2", {"tokenCount": {"inputTokens": 0, "outputTokens": 0}}),
+                     kv("bubbleId:c2:b3", {"tokenCount": {"inputTokens": 7, "outputTokens": 1}}),
+                     ("bubbleId:c2:b4", "not json")))
+        rows = self.rows()
+        self.assertEqual([rows[("Cursor", m)][k] for m in ("claude-4-sonnet", "unknown") for k in ("sessions", "calls", "input", "output")],
+                         [1, 1, 10, 5, 1, 1, 7, 1])
+
+    def test_continue_groups_by_provider_and_model(self):
+        self.sqlite(self.paths["CONTINUE_DIR"] / "dev_data" / "devdata.sqlite",
+                    ("CREATE TABLE tokens_generated (model TEXT, provider TEXT, tokens_generated INTEGER, tokens_prompt INTEGER, timestamp TEXT)",),
+                    ("INSERT INTO tokens_generated VALUES (?, ?, ?, ?, ?)",
+                     ("gpt-4o", "openai", 5, 50, "2025-05-22T10:00:00"), ("gpt-4o", "openai", 1, 10, "2025-05-23T10:00:00")))
+        row = self.rows()[("Continue", "openai/gpt-4o")]
+        self.assertEqual((row["calls"], row["input"], row["output"], row["first"], row["last"]),
+                         (2, 60, 6, "2025-05-22T10:00:00", "2025-05-23T10:00:00"))
+
+    def test_copilot_adds_every_run_of_a_resumed_session(self):
+        run = lambda n: {"type": "session.shutdown", "timestamp": f"2026-05-27T10:2{n}:00Z", "data": {"modelMetrics": {
+            "claude-haiku-4.5": {"requests": {"count": n}, "usage": {"inputTokens": 100 * n, "outputTokens": n, "cacheReadTokens": 10 * n}}}}}
+        events = self.paths["COPILOT_SESSIONS_DIR"] / "s1" / "events.jsonl"
+        events.parent.mkdir(parents=True)
+        events.write_text("\n".join(json.dumps(e) for e in (run(4), {"type": "session.resume"}, run(3))) + "\n")
+        row = self.rows()[("Copilot CLI", "claude-haiku-4.5")]
+        self.assertEqual((row["sessions"], row["calls"], row["input"], row["output"], row["cache_read"]), (1, 7, 700, 7, 70))
+
+    def test_reads_wal_database_without_shm_file(self):
+        # Antigravity leaves WAL-mode databases with no -shm file, which mode=ro alone can't open.
+        path = self.root / "space dir" / "wal.db"
+        self.sqlite(path, ("PRAGMA journal_mode=WAL",), ("CREATE TABLE t (x)",), ("INSERT INTO t VALUES (1)",))
+        for side in ("-wal", "-shm"):  # macOS SQLite keeps these after close; Antigravity's state has neither
+            Path(str(path) + side).unlink(missing_ok=True)
+        db = scanner._ro_sqlite(path)
+        self.assertEqual(db.execute("SELECT x FROM t").fetchall(), [(1,)])
+        db.close()
+
+    def test_unreadable_store_is_reported_not_raised(self):
+        bad = self.paths["CURSOR_USER_DIR"] / "globalStorage" / "state.vscdb"
+        bad.parent.mkdir(parents=True)
+        bad.write_bytes(b"not a database" * 100)
+        self.assertIn("Cursor", scanner.other_tool_usage()["errors"])
+
+    def test_secret_scan_covers_other_tool_stores(self):
+        key = "sk-" + "Zq8" * 16
+        self.sqlite(self.paths["CURSOR_USER_DIR"] / "globalStorage" / "state.vscdb",
+                    ("CREATE TABLE cursorDiskKV (key TEXT, value BLOB)",),
+                    ("INSERT INTO cursorDiskKV VALUES (?, ?)", ("bubbleId:c1:b1", json.dumps({"text": "export OPENAI_API_KEY=" + key}))))
+        with mock.patch.object(scanner, "DEFAULT_PROJECTS_DIRS", []), \
+                mock.patch.dict(os.environ, {"CODEX_HOME": str(self.root / "codex")}):
+            result = scan_secrets()
+        self.assertEqual([(f["type"], f["project"], f["line"]) for f in result["findings"]], [("OpenAI API key", "Cursor", None)])
+        self.assertNotIn(key, json.dumps(result))
 
 
 if __name__ == "__main__":

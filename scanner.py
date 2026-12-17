@@ -2,9 +2,11 @@
 scanner.py - Scans Claude Code and Codex JSONL logs into SQLite.
 """
 
+import hashlib
 import json
 import os
 import glob
+import re
 import sqlite3
 from pathlib import Path
 from datetime import datetime, timezone
@@ -20,7 +22,9 @@ VERSION = "1.7.1"
 PROJECTS_DIR = Path.home() / ".claude" / "projects"
 XCODE_PROJECTS_DIR = Path.home() / "Library" / "Developer" / "Xcode" / "CodingAssistant" / "ClaudeAgentConfig" / "projects"
 DB_PATH = Path(os.environ.get("CLAUDE_USAGE_DB", Path.home() / ".claude" / "usage.db"))
-DEFAULT_PROJECTS_DIRS = [PROJECTS_DIR, XCODE_PROJECTS_DIR]
+# The Claude desktop app's agent mode runs Claude Code and keeps its transcripts here.
+CLAUDE_DESKTOP_SESSIONS_DIR = Path.home() / "Library" / "Application Support" / "Claude" / "local-agent-mode-sessions"
+DEFAULT_PROJECTS_DIRS = [PROJECTS_DIR, XCODE_PROJECTS_DIR, CLAUDE_DESKTOP_SESSIONS_DIR]
 CODEX_LONG_CONTEXT_THRESHOLD = 272_000
 LONG_CONTEXT_SQL = (
     "source = 'codex' AND "
@@ -449,6 +453,8 @@ def project_name_from_cwd(cwd):
     """Derive a friendly project name from cwd path."""
     if not cwd:
         return "unknown"
+    if "/local-agent-mode-sessions/" in cwd.replace("\\", "/"):
+        return "Claude desktop"  # each agent session gets its own scratch folder
     # Normalize to forward slashes, take last 2 components
     parts = cwd.replace("\\", "/").rstrip("/").split("/")
     if len(parts) >= 2:
@@ -1029,6 +1035,14 @@ def insert_turns(conn, turns):
     ])
 
 
+def _jsonl_under(d):
+    """Transcripts under d. Claude desktop keeps them in hidden .claude/projects folders,
+    which ** skips, next to audit.jsonl copies that lack session ids and timestamps."""
+    found = glob.glob(str(d / "**" / "*.jsonl"), recursive=True)
+    found += glob.glob(str(d / "**" / ".claude" / "projects" / "**" / "*.jsonl"), recursive=True)
+    return sorted({f for f in found if os.path.basename(f) != "audit.jsonl"})
+
+
 def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True):
     conn = get_db(db_path)
     init_db(conn)
@@ -1046,7 +1060,7 @@ def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True):
             continue
         if verbose:
             print(f"Scanning {d} ...")
-        jsonl_files.extend(glob.glob(str(d / "**" / "*.jsonl"), recursive=True))
+        jsonl_files.extend(_jsonl_under(d))
     jsonl_files.sort()
     codex_files = []
     if not projects_dirs and not projects_dir:
@@ -1347,6 +1361,333 @@ def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True):
     conn.close()
     return {"new": new_files, "updated": updated_files, "skipped": skipped_files,
             "turns": total_turns, "sessions": len(total_sessions)}
+
+
+# Secret formats the security page reports. The boundaries stop a key-shaped run
+# inside base64 data from matching; a private key needs a real body, not "MIIE...".
+_TOKEN_PATTERNS = {
+    "Anthropic API key": r"sk-ant-[A-Za-z0-9_-]{20,}",
+    "OpenAI API key": r"sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{32,}",
+    "AWS access key": r"(?:AKIA|ASIA)[0-9A-Z]{16}",
+    "GitHub token": r"gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,}",
+    "Slack token": r"xox[abprs]-[A-Za-z0-9-]{10,}",
+    "Google API key": r"AIza[0-9A-Za-z_-]{35}",
+}
+SECRET_TYPES = list(_TOKEN_PATTERNS) + ["Private key"]
+_SECRET_RE = re.compile("|".join(
+    [rf"(?P<s{i}>(?<![A-Za-z0-9_-])(?:{rx})(?![A-Za-z0-9]))" for i, rx in enumerate(_TOKEN_PATTERNS.values())]
+    + [rf"(?P<s{len(_TOKEN_PATTERNS)}>-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----\s*[A-Za-z0-9+/=]{{64}})"]))
+# JSON-escaped newlines/tabs (once or twice escaped) become spaces, so a key right
+# after "\n" still has a word boundary and a PEM body still follows its header.
+_JSON_ESCAPES = re.compile(r"\\+[nrt]")
+# Every pattern above starts with one of these literals. Running the full regex only
+# where one occurs keeps a first scan of hundreds of MB to seconds, not minutes.
+_SECRET_HINT = re.compile(r"sk-|AKIA|ASIA|gh[pousr]_|github_pat_|xox[abprs]-|AIza|-----BEGIN ")
+_secret_cache = {}  # path -> ((mtime, size), findings)
+
+
+def _secret_files(projects_dirs=None):
+    """The transcript and rollout files scan() reads, for the same arguments."""
+    dirs = [Path(d) for d in projects_dirs] if projects_dirs else DEFAULT_PROJECTS_DIRS
+    files = {f for d in dirs if d.exists() for f in _jsonl_under(d)}
+    if not projects_dirs:
+        codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
+        files.update(str(f) for f in (codex_home / "sessions").rglob("rollout-*.jsonl"))
+    return sorted(files)
+
+
+def _other_secret_stores():
+    """Other AI tools' chat stores, as {path: tool}. SQLite files are scanned as raw text,
+    with their write-ahead logs, which hold the newest writes."""
+    # shortcut: a key split across SQLite overflow pages is missed; rare for keys under 100 chars.
+    stores = {}
+    globs = [
+        ("Antigravity", ANTIGRAVITY_DIR, ["conversations/*.db", "conversation_summaries.db"]),
+        ("Cursor", CURSOR_USER_DIR, ["globalStorage/state.vscdb", "workspaceStorage/*/state.vscdb"]),
+        ("Continue", CONTINUE_DIR, ["sessions/*.json", "dev_data/devdata.sqlite"]),
+        ("Copilot CLI", COPILOT_SESSIONS_DIR, ["*/events.jsonl"]),
+        ("OpenCode", OPENCODE_DB.parent, [OPENCODE_DB.name]),
+    ]
+    for tool, root, patterns in globs:
+        for pattern in patterns:
+            for path in root.glob(pattern):
+                for f in (path, Path(str(path) + "-wal")):
+                    if f.is_file():
+                        stores[str(f)] = tool
+    return stores
+
+
+def _scan_file_for_secrets(path, tool=None):
+    findings, meta = [], {}
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for lineno, line in enumerate(f, 1):
+            if lineno == 1 and '"session_meta"' in line:
+                try:
+                    meta = json.loads(line).get("payload") or {}
+                except ValueError:
+                    pass
+            if not _SECRET_HINT.search(line):
+                continue
+            # One entry per distinct value per line: a record often repeats its input in its display text.
+            text = _JSON_ESCAPES.sub(" ", line)
+            found = (_SECRET_RE.match(text, h.start()) for h in _SECRET_HINT.finditer(text))
+            matches = list({m.group(0): m for m in found if m and "EXAMPLE" not in m.group(0)}.values())
+            if not matches:
+                continue
+            try:
+                record = json.loads(line)
+            except ValueError:
+                record = {}
+            if not isinstance(record, dict):
+                record = {}
+            for m in matches:
+                value, kind = m.group(0), SECRET_TYPES[int(m.lastgroup[1:])]
+                # Never keep the secret itself: a short prefix to recognise it, a hash to group it.
+                shown = value.split("-----")[1] if kind == "Private key" else value[:8] + "…"
+                findings.append({
+                    "type": kind,
+                    "masked": shown,
+                    "length": len(value),
+                    "fingerprint": hashlib.sha256(value.encode()).hexdigest()[:12],
+                    "file": path,
+                    "line": lineno if path.endswith((".jsonl", ".json")) else None,  # raw database bytes have no lines
+                    "timestamp": record.get("timestamp"),
+                    "session_id": record.get("sessionId") or meta.get("id"),
+                    "project": tool or project_name_from_cwd(record.get("cwd") or meta.get("cwd")),
+                })
+    return findings
+
+
+def scan_secrets(projects_dirs=None):
+    """Find known secret formats in transcripts and other AI tools' chat stores.
+    Values are masked; rescans only changed files."""
+    files = dict.fromkeys(_secret_files(projects_dirs))
+    if not projects_dirs:
+        files.update(_other_secret_stores())
+    for gone in set(_secret_cache) - set(files):
+        del _secret_cache[gone]
+    findings = []
+    for path, tool in files.items():
+        try:
+            st = os.stat(path)
+            key = (st.st_mtime, st.st_size)
+            if _secret_cache.get(path, (None,))[0] != key:
+                _secret_cache[path] = (key, _scan_file_for_secrets(path, tool))
+        except OSError:
+            continue
+        findings.extend(_secret_cache[path][1])
+    return {"files_scanned": len(files), "findings": findings,
+            "generated_at": datetime.now(timezone.utc).isoformat()}
+
+
+# ---- Other AI tools: read-only usage summaries for the "Other tools" page. ----
+# These stay out of the turns table: each tool records different (sometimes partial)
+# data, and the Claude/Codex cost model and filters assume exactly those two sources.
+ANTIGRAVITY_DIR = Path.home() / ".gemini" / "antigravity"
+CURSOR_USER_DIR = Path.home() / "Library" / "Application Support" / "Cursor" / "User"
+CONTINUE_DIR = Path.home() / ".continue"
+COPILOT_SESSIONS_DIR = Path.home() / ".copilot" / "session-state"
+OPENCODE_DB = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
+
+
+def _ro_sqlite(path):
+    uri = Path(path).absolute().as_uri()
+    db = sqlite3.connect(uri + "?mode=ro", uri=True)
+    try:
+        db.execute("SELECT 1 FROM sqlite_master LIMIT 1")
+        return db
+    except sqlite3.OperationalError:
+        db.close()
+    # A WAL database without its -shm file can't be opened read-only (SQLite would have to
+    # create the -shm). Read the main file as a snapshot; writes still in a -wal are skipped.
+    return sqlite3.connect(uri + "?mode=ro&immutable=1", uri=True)
+
+
+def _pb_fields(data):
+    """Protobuf wire format as (field, int or bytes) pairs; raises ValueError if malformed."""
+    out, i = [], 0
+
+    def varint():
+        nonlocal i
+        value = shift = 0
+        while True:
+            if i >= len(data):
+                raise ValueError("truncated varint")
+            byte = data[i]
+            i += 1
+            value |= (byte & 0x7F) << shift
+            shift += 7
+            if byte < 0x80:
+                return value
+
+    while i < len(data):
+        key = varint()
+        field, wire = key >> 3, key & 7
+        if wire == 0:
+            out.append((field, varint()))
+        elif wire == 2:
+            n = varint()
+            if i + n > len(data):
+                raise ValueError("truncated bytes")
+            out.append((field, data[i:i + n]))
+            i += n
+        elif wire in (1, 5):
+            i += 8 if wire == 1 else 4
+        else:
+            raise ValueError(f"wire type {wire}")
+    return out
+
+
+def _usage_row(tool, model):
+    return {"tool": tool, "model": model, "sessions": set(), "calls": 0, "input": 0, "output": 0,
+            "cache_read": 0, "cache_write": 0, "first": None, "last": None}
+
+
+def _seen(row, *times):
+    for t in times:
+        if t:
+            row["first"] = min(row["first"] or t, t)
+            row["last"] = max(row["last"] or t, t)
+
+
+def _iso_ms(ms):
+    return datetime.fromtimestamp(ms / 1000, timezone.utc).isoformat() if ms else None
+
+
+def _antigravity_usage(rows):
+    # gen_metadata holds one GenerationMetadata per model call: field 1 -> {4: ModelUsageStats,
+    # 19: model name}. ModelUsageStats (from the schema in Antigravity's language server):
+    # 2 input, 3 output, 4 cache write, 5 cache read.
+    # shortcut: calls carry no timestamp, so dates are the conversation's first/last step.
+    for db_path in sorted((ANTIGRAVITY_DIR / "conversations").glob("*.db")):
+        db = _ro_sqlite(db_path)
+        try:
+            times = []
+            for (blob,) in db.execute("SELECT metadata FROM steps"):
+                try:
+                    times += [v for f, v in _pb_fields(dict(_pb_fields(blob or b"")).get(1, b""))
+                              if f == 1 and isinstance(v, int)]
+                except (ValueError, TypeError):
+                    pass
+            first = datetime.fromtimestamp(min(times), timezone.utc).isoformat() if times else None
+            last = datetime.fromtimestamp(max(times), timezone.utc).isoformat() if times else None
+            for (blob,) in db.execute("SELECT data FROM gen_metadata"):
+                try:
+                    gen = dict(_pb_fields(dict(_pb_fields(blob or b"")).get(1, b"")))
+                    stats = dict(_pb_fields(gen.get(4, b"")))
+                except (ValueError, TypeError):
+                    continue
+                if not stats:
+                    continue
+                name = gen.get(19)
+                model = name.decode("utf-8", "replace") if isinstance(name, bytes) else "unknown"
+                row = rows.setdefault(("Antigravity", model), _usage_row("Antigravity", model))
+                row["sessions"].add(db_path.stem)
+                row["calls"] += 1
+                for key, field in (("input", 2), ("output", 3), ("cache_write", 4), ("cache_read", 5)):
+                    row[key] += stats.get(field, 0) if isinstance(stats.get(field, 0), int) else 0
+                _seen(row, first, last)
+        finally:
+            db.close()
+
+
+def _cursor_usage(rows):
+    # Composer chats name their model only sometimes, and only some messages keep a tokenCount.
+    db_path = CURSOR_USER_DIR / "globalStorage" / "state.vscdb"
+    if not db_path.exists():
+        return
+    db = _ro_sqlite(db_path)
+    try:
+        model_of = {}
+        for key, value in db.execute("SELECT key, value FROM cursorDiskKV WHERE key LIKE 'composerData:%'"):
+            try:
+                chat = json.loads(value)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(chat, dict):
+                continue
+            chat_id = key.split(":", 1)[1]
+            model = (chat.get("modelConfig") or {}).get("modelName") or "unknown"
+            model_of[chat_id] = model
+            row = rows.setdefault(("Cursor", model), _usage_row("Cursor", model))
+            row["sessions"].add(chat_id)
+            _seen(row, _iso_ms(chat.get("createdAt")), _iso_ms(chat.get("lastUpdatedAt")))
+        for key, value in db.execute("SELECT key, value FROM cursorDiskKV WHERE key LIKE 'bubbleId:%'"):
+            try:
+                tokens = (json.loads(value) or {}).get("tokenCount") or {}
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if not (tokens.get("inputTokens") or tokens.get("outputTokens")):
+                continue
+            model = model_of.get(key.split(":")[1], "unknown")
+            row = rows.setdefault(("Cursor", model), _usage_row("Cursor", model))
+            row["calls"] += 1
+            row["input"] += tokens.get("inputTokens") or 0
+            row["output"] += tokens.get("outputTokens") or 0
+    finally:
+        db.close()
+
+
+def _continue_usage(rows):
+    db_path = CONTINUE_DIR / "dev_data" / "devdata.sqlite"
+    if not db_path.exists():
+        return
+    db = _ro_sqlite(db_path)
+    try:
+        for provider, model, calls, prompt, generated, first, last in db.execute(
+                "SELECT provider, model, COUNT(*), SUM(tokens_prompt), SUM(tokens_generated), "
+                "MIN(timestamp), MAX(timestamp) FROM tokens_generated GROUP BY provider, model"):
+            name = f"{provider}/{model}"
+            row = rows.setdefault(("Continue", name), _usage_row("Continue", name))
+            row["calls"] += calls
+            row["input"] += prompt or 0
+            row["output"] += generated or 0
+            _seen(row, first, last)
+    finally:
+        db.close()
+
+
+def _copilot_usage(rows):
+    # Copilot CLI writes per-model totals at each session.shutdown. They cover that run
+    # only (a resumed session starts again from zero), so every shutdown adds up.
+    for events in sorted(COPILOT_SESSIONS_DIR.glob("*/events.jsonl")):
+        runs, times = [], []
+        with open(events, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                if event.get("timestamp"):
+                    times.append(event["timestamp"])
+                if event.get("type") == "session.shutdown":
+                    runs.append((event.get("data") or {}).get("modelMetrics") or {})
+        for model, m in ((model, m) for metrics in runs if isinstance(metrics, dict) for model, m in metrics.items()):
+            usage = (m or {}).get("usage") or {}
+            row = rows.setdefault(("Copilot CLI", model), _usage_row("Copilot CLI", model))
+            row["sessions"].add(events.parent.name)
+            row["calls"] += ((m or {}).get("requests") or {}).get("count") or 0
+            row["input"] += usage.get("inputTokens") or 0
+            row["output"] += usage.get("outputTokens") or 0
+            row["cache_read"] += usage.get("cacheReadTokens") or 0
+            row["cache_write"] += usage.get("cacheWriteTokens") or 0
+            _seen(row, *times[:1], *times[-1:])
+
+
+def other_tool_usage():
+    """Per-tool, per-model token totals from AI tools other than Claude Code and Codex."""
+    rows, errors = {}, {}
+    for tool, reader in (("Antigravity", _antigravity_usage), ("Cursor", _cursor_usage),
+                         ("Continue", _continue_usage), ("Copilot CLI", _copilot_usage)):
+        try:
+            reader(rows)
+        except (OSError, sqlite3.Error) as e:  # one unreadable tool must not hide the others
+            errors[tool] = str(e)
+    out = [dict(r, sessions=len(r["sessions"])) for r in rows.values()]
+    out.sort(key=lambda r: (r["tool"], -(r["input"] + r["output"] + r["cache_read"])))
+    return {"rows": out, "errors": errors, "generated_at": datetime.now(timezone.utc).isoformat()}
 
 
 if __name__ == "__main__":

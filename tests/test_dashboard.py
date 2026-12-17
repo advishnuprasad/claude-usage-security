@@ -365,6 +365,9 @@ class TestDashboardHTTP(unittest.TestCase):
             (_s, "DB_PATH"):                (_s.DB_PATH,                tmp / "usage.db"),
             (_s, "PROJECTS_DIR"):           (_s.PROJECTS_DIR,           tmp_projects),
             (_s, "DEFAULT_PROJECTS_DIRS"):  (_s.DEFAULT_PROJECTS_DIRS,  [tmp_projects]),
+            # Other AI tools' stores, read by /api/other and the secrets scan.
+            **{(_s, name): (getattr(_s, name), tmp / "none" / name)
+               for name in ("ANTIGRAVITY_DIR", "CURSOR_USER_DIR", "CONTINUE_DIR", "COPILOT_SESSIONS_DIR", "OPENCODE_DB")},
         }
         for (mod, name), (_orig, new) in cls._patches.items():
             setattr(mod, name, new)
@@ -381,6 +384,20 @@ class TestDashboardHTTP(unittest.TestCase):
         for (mod, name), (orig, _new) in cls._patches.items():
             setattr(mod, name, orig)
         cls._tmpdir.cleanup()
+
+    def test_other_tools_page_and_api(self):
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/other") as resp:
+            self.assertIn(b"Other AI tools", resp.read())
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/other") as resp:
+            data = json.loads(resp.read())
+        self.assertEqual((data["rows"], data["errors"]), ([], {}))
+
+    def test_security_page_and_api(self):
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/security") as resp:
+            self.assertIn(b"Security Exposure", resp.read())
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/security") as resp:
+            data = json.loads(resp.read())
+        self.assertEqual(data["findings"], [])
 
     def test_index_returns_html(self):
         url = f"http://127.0.0.1:{self.port}/"

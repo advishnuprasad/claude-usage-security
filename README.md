@@ -1,4 +1,11 @@
-# Claude Code Usage Dashboard
+# Claude Code Usage Dashboard + Security Exposure
+
+> **This is a fork of [phuryn/claude-usage](https://github.com/phuryn/claude-usage)**, created by Paweł Huryn ([The Product Compass Newsletter](https://www.productcompass.pm)) and released under the MIT License. All credit for the original usage dashboard goes to him.
+>
+> This fork adds a security layer on top of it:
+> - **Security page** (`/security`): scans local AI-tool transcripts and stores (Claude Code, Claude desktop, Codex, Antigravity, Cursor, Continue, Copilot CLI, OpenCode) for exposed secrets such as Anthropic, OpenAI, AWS, GitHub, Slack and Google keys and private keys. Values are always masked; nothing leaves the machine.
+> - **Other tools page** (`/other`): token usage from Antigravity, Cursor, Continue and Copilot CLI.
+> - Claude desktop agent sessions on the main usage page, and a light theme.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](LICENSE)
 [![claude-code](https://img.shields.io/badge/claude--code-black?style=flat-square)](https://claude.ai/code)
