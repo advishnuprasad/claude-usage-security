@@ -3,9 +3,11 @@
 > **This is a fork of [phuryn/claude-usage](https://github.com/phuryn/claude-usage)**, created by Paweł Huryn ([The Product Compass Newsletter](https://www.productcompass.pm)) and released under the MIT License. All credit for the original usage dashboard goes to him.
 >
 > This fork adds a security layer on top of it:
-> - **Security page** (`/security`): scans local AI-tool transcripts and stores (Claude Code, Claude desktop, Codex, Antigravity, Cursor, Continue, Copilot CLI, OpenCode) for exposed secrets such as Anthropic, OpenAI, AWS, GitHub, Slack and Google keys and private keys. Values are always masked; nothing leaves the machine.
-> - **Other tools page** (`/other`): token usage from Antigravity, Cursor, Continue and Copilot CLI.
-> - Claude desktop agent sessions on the main usage page, and a light theme.
+> - **[Security exposure page](#security-exposure)** (`/security`): finds API keys, tokens and private keys that leaked into your AI coding tools' local chat history.
+> - **[Other AI tools page](#other-ai-tools)** (`/other`): token usage from Antigravity, Cursor, Continue and Copilot CLI.
+> - Claude desktop agent sessions on the main usage page, a light theme, and a header that shows the name of whoever runs it (for example "Ann's AI Usage").
+>
+> The Homebrew install and the VS Code Marketplace extension below come from the original project and don't include these additions. Use the uv/pipx, clone or Docker instructions instead.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](LICENSE)
 [![claude-code](https://img.shields.io/badge/claude--code-black?style=flat-square)](https://claude.ai/code)
@@ -36,10 +38,57 @@ Captures usage from:
 - **Dispatched Code sessions** (sessions routed through Claude Code)
 - **Codex CLI** sessions written to the local rollout directory
 
+- **Claude desktop app** agent sessions (`~/Library/Application Support/Claude/local-agent-mode-sessions/`), listed under the project "Claude desktop"
+
 **Not captured:**
 - **Cowork sessions** — these run server-side and do not write local JSONL transcripts
 
 ---
+
+## Security exposure
+
+Anything pasted into an AI coding tool, or printed by a command it runs, is saved in that tool's local history: `.env` files, `cat ~/.aws/credentials`, a token in a curl command. The **Security** button in the dashboard header opens `http://127.0.0.1:8080/security`, which scans that history for secrets that look real.
+
+**Detected:** Anthropic, OpenAI, AWS access, GitHub, Slack and Google API keys, plus private keys (PEM blocks with a key body). Lookalikes are skipped: keys embedded in longer strings, placeholder bodies like `MIIE...`, and AWS's documented `EXAMPLE` keys.
+
+**Scanned:**
+
+| Tool | Location |
+|------|----------|
+| Claude Code (CLI, VS Code, Xcode) | `~/.claude/projects/` and the Xcode directory |
+| Claude desktop | `~/Library/Application Support/Claude/local-agent-mode-sessions/` |
+| Codex | `~/.codex/sessions/` |
+| Antigravity | `~/.gemini/antigravity/` conversation databases |
+| Cursor | `~/Library/Application Support/Cursor/User/` state databases |
+| Continue | `~/.continue/sessions/` and `dev_data/` |
+| Copilot CLI | `~/.copilot/session-state/` |
+| OpenCode | `~/.local/share/opencode/opencode.db` |
+
+**What the page shows:**
+- **Totals:** distinct secrets, occurrences, and the projects and files they appear in.
+- **Exposed secrets:** one row per secret, with its type, a masked value (first 8 characters; private keys show only their header), and where and when it was first and last seen.
+- **Where they appear:** every occurrence, with project, session, time and `file:line`. Database stores have no line number or timestamp.
+
+**Privacy:** the scan is read-only and runs on your machine. Full secret values are never shown, stored or sent anywhere; the page only receives masked values and a short hash used to group repeats. Results are cached per file and rescanned when a file changes.
+
+**What to do with a finding:** revoke or rotate the key with its provider. Deleting the chat doesn't undo the exposure, because the text was already sent to that tool's model provider.
+
+With `--projects-dir`, only Claude Code transcripts in that directory are scanned. In Docker, only the folders mounted into the container are scanned.
+
+---
+
+## Other AI tools
+
+The **Other tools** button opens `/other`, a per-tool and per-model table of tokens and calls from AI coding tools other than Claude Code and Codex. These tools bill through their own plans, so no costs are estimated.
+
+| Tool | What's read |
+|------|-------------|
+| Antigravity | Exact input, output and cache tokens per model call. Dates are per conversation, because individual calls have no timestamp. |
+| Cursor | Token counts that Cursor stored locally. This is partial; full usage is only on cursor.com. |
+| Continue | Generated tokens per provider and model. Models prefixed `ollama/` run locally. |
+| Copilot CLI | Per-model totals from each session run. |
+
+**Not readable:** Windsurf (encrypted conversations), VS Code Copilot Chat (no token counts stored), OpenCode (no usage until it has messages).
 
 ## Requirements
 
@@ -65,30 +114,30 @@ After install, the `claude-usage` command is on your `PATH` and accepts the same
 
 ### Any OS (uv tool / pipx)
 ```
-uv tool install git+https://github.com/phuryn/claude-usage
+uv tool install git+https://github.com/advishnuprasad/claude-usage-security
 claude-usage dashboard
 ```
 
-Installs the `claude-usage` command without a clone (works with [`pipx`](https://pipx.pypa.io/) too: `pipx install git+https://github.com/phuryn/claude-usage`). The tool stays dependency-free — this only adds packaging metadata, no third-party runtime deps (#144).
+Installs the `claude-usage` command without a clone (works with [`pipx`](https://pipx.pypa.io/) too: `pipx install git+https://github.com/advishnuprasad/claude-usage-security`). The tool stays dependency-free — this only adds packaging metadata, no third-party runtime deps (#144).
 
 ### macOS / Linux (clone)
 ```
-git clone https://github.com/phuryn/claude-usage
-cd claude-usage
+git clone https://github.com/advishnuprasad/claude-usage-security
+cd claude-usage-security
 python3 cli.py dashboard
 ```
 
 ### Windows
 ```
-git clone https://github.com/phuryn/claude-usage
-cd claude-usage
+git clone https://github.com/advishnuprasad/claude-usage-security
+cd claude-usage-security
 python cli.py dashboard
 ```
 
 ### Docker
 ```
-git clone https://github.com/phuryn/claude-usage
-cd claude-usage
+git clone https://github.com/advishnuprasad/claude-usage-security
+cd claude-usage-security
 bash scripts/run-docker.sh
 ```
 
@@ -208,8 +257,8 @@ See [vscode-extension/README.md](vscode-extension/README.md) for settings, comma
 
 | File | Purpose |
 |------|---------|
-| `scanner.py` | Parses JSONL transcripts, writes to `~/.claude/usage.db` |
-| `dashboard.py` | HTTP server + single-page HTML/JS dashboard |
+| `scanner.py` | Parses JSONL transcripts, writes to `~/.claude/usage.db`; also the secret scan and other-tool readers |
+| `dashboard.py` | HTTP server + single-page HTML/JS dashboard, plus the Security and Other tools pages |
 | `cli.py` | `scan`, `today`, `week`, `stats`, `dashboard` commands |
 | `Formula/claude-usage.rb` | Homebrew formula — install with `brew tap phuryn/claude-usage` then `brew install phuryn/claude-usage/claude-usage` |
 | `vscode-extension/` | VS Code extension — embeds the dashboard inside VS Code |

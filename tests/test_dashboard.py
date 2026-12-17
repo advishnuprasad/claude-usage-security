@@ -395,6 +395,23 @@ class TestDashboardHTTP(unittest.TestCase):
     def test_security_page_and_api(self):
         with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/security") as resp:
             self.assertIn(b"Security Exposure", resp.read())
+
+    def test_pages_show_owner_name(self):
+        import dashboard
+        for path in ("/", "/security", "/other"):
+            with urllib.request.urlopen(f"http://127.0.0.1:{self.port}{path}") as resp:
+                page = resp.read().decode()
+            self.assertNotIn("__OWNER__", page)
+            self.assertIn(f"<h1>{dashboard.OWNER} AI Usage", page)
+
+    def test_owner_name_falls_back_and_escapes(self):
+        import dashboard
+        with mock.patch("pwd.getpwuid", side_effect=KeyError), \
+             mock.patch("getpass.getuser", return_value="<b>ann</b> x"):
+            self.assertEqual(dashboard.owner_name(), "&lt;b&gt;ann&lt;/b&gt;&#x27;s")
+        with mock.patch("pwd.getpwuid", side_effect=KeyError), \
+             mock.patch("getpass.getuser", return_value="root"):
+            self.assertEqual(dashboard.owner_name(), "My")
         with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/security") as resp:
             data = json.loads(resp.read())
         self.assertEqual(data["findings"], [])

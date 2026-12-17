@@ -2,6 +2,8 @@
 dashboard.py - Local web dashboard served on localhost:8080.
 """
 
+import getpass
+import html
 import ipaddress
 import json
 import os
@@ -27,6 +29,26 @@ DB_PATH = Path(os.environ.get("CLAUDE_USAGE_DB", Path.home() / ".claude" / "usag
 SURFACE = "web"
 RESCAN_LOCK = threading.Lock()
 SECURITY_LOCK = threading.Lock()  # one secrets scan at a time; a waiting request then reads the cache
+
+
+def owner_name():
+    """Possessive heading name from the OS account: first word of the full name, else the login."""
+    name = ""
+    try:
+        import pwd  # not on Windows
+        name = pwd.getpwuid(os.getuid()).pw_gecos.split(",")[0].strip()
+    except (ImportError, KeyError):
+        pass
+    if not name:
+        try:
+            name = getpass.getuser()
+        except Exception:  # no USER/LOGNAME and no passwd entry
+            pass
+    words = name.split()
+    return html.escape(f"{words[0]}'s" if words and words[0] != "root" else "My")
+
+
+OWNER = owner_name()
 
 
 def get_dashboard_data(db_path=DB_PATH):
@@ -534,8 +556,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <body>
 <header>
   <div class="header-title">
-    <span class="header-icon" role="img" aria-label="Vishnu's laptop"></span>
-    <h1>Vishnu's laptop &middot; AI Usage</h1>
+    <span class="header-icon" role="img" aria-label="__OWNER__ AI Usage"></span>
+    <h1>__OWNER__ AI Usage</h1>
   </div>
   <div class="meta" id="meta">Loading...</div>
   <div class="header-actions">
@@ -756,8 +778,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   <div class="footer-content">
     <p class="pricing-note">Estimates use December 2026 <a href="https://claude.com/pricing#api" target="_blank">Anthropic</a> and <a href="https://developers.openai.com/api/docs/pricing" target="_blank">OpenAI</a> API prices for models with known rates. The estimates show what API usage would cost. Subscription charges for Claude or ChatGPT follow your plan.</p>
     <p>
-      Vishnu's laptop
-      &nbsp;&middot;&nbsp;
       Based on <a href="https://github.com/phuryn/claude-usage" target="_blank">claude-usage</a> by Pawe&#322; Huryn (<a href="https://www.productcompass.pm" target="_blank">The Product Compass</a>)
       &nbsp;&middot;&nbsp;
       License: MIT
@@ -2655,7 +2675,7 @@ SUBPAGE_HEAD = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>__TITLE__ · Vishnu's laptop</title>
+<title>__TITLE__ · __OWNER__ AI Usage</title>
 <script>try { document.documentElement.dataset.theme = localStorage.getItem('theme') || (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'); } catch (e) {}</script>
 <style>
   :root { --bg: #161617; --card: #1E1F20; --border: #2C2D2E; --text: #BFBFBF; --muted: #8B8B8D; --control-edge: #6F6F70; --accent: #d97757; --blue: #48A0C7; --green: #74C991; --red: #C74E39; }
@@ -2734,7 +2754,7 @@ function fmtN(n) {
 SUBPAGE_END = "</script>\n</body>\n</html>\n"
 
 SECURITY_TEMPLATE = (SUBPAGE_HEAD.replace("__TITLE__", "Security Exposure") + r"""<header>
-  <h1>Vishnu's laptop &middot; Security Exposure</h1>
+  <h1>__OWNER__ AI Usage &middot; Security Exposure</h1>
   <div class="meta" id="meta" role="status">Scanning&hellip;</div>
   <div class="header-actions">
     <button id="theme-btn" onclick="toggleTheme()">&#x263E; Dark</button>
@@ -2807,7 +2827,7 @@ load();
 """ + SUBPAGE_END)
 
 OTHER_TEMPLATE = (SUBPAGE_HEAD.replace("__TITLE__", "Other AI tools") + r"""<header>
-  <h1>Vishnu's laptop &middot; Other AI tools</h1>
+  <h1>__OWNER__ AI Usage &middot; Other AI tools</h1>
   <div class="meta" id="meta" role="status">Reading&hellip;</div>
   <div class="header-actions">
     <button id="theme-btn" onclick="toggleTheme()">&#x263E; Dark</button>
@@ -2942,8 +2962,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             # author time. json.dumps produces a valid JS object literal for the
             # `window.APP_CONFIG = __APP_CONFIG_JSON__;` placeholder in the head.
             config = json.dumps({"version": VERSION, "surface": SURFACE})
-            html = HTML_TEMPLATE.replace("__APP_CONFIG_JSON__", config)
-            body = html.encode("utf-8")
+            page = HTML_TEMPLATE.replace("__APP_CONFIG_JSON__", config)
+            body = page.replace("__OWNER__", OWNER).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -2966,7 +2986,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
         elif path == "/security":
-            body = SECURITY_TEMPLATE.encode("utf-8")
+            body = SECURITY_TEMPLATE.replace("__OWNER__", OWNER).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -2986,7 +3006,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
         elif path == "/other":
-            body = OTHER_TEMPLATE.encode("utf-8")
+            body = OTHER_TEMPLATE.replace("__OWNER__", OWNER).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
